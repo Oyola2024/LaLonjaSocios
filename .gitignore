@@ -11,3 +11,6 @@ wheels/
 
 backups/
 *.sqlite3src/tailwindcss
+src/tailwindcss
+src/staticfiles/
+src/db.sqlite3
