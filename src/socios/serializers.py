@@ -14,10 +14,11 @@ class SocioSerializer(serializers.ModelSerializer):
             'email',
             'direccion',
             'fecha_alta',
+            'fecha_reingreso',
             'activo',
         ]
 
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'fecha_reingreso']
 
     def validate_telefono(self, value):
         # Se guardan solo los números: "358 412-3456" -> "3584123456"
@@ -46,6 +47,7 @@ class SocioEstadoSerializer(serializers.ModelSerializer):
             'email',
             'direccion',
             'fecha_alta',
+            'fecha_reingreso',
             'activo',
             'estado',
             'meses_adeudados',
@@ -55,21 +57,26 @@ class SocioEstadoSerializer(serializers.ModelSerializer):
             'link_whatsapp',
         ]
 
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'fecha_reingreso']
+
+    # La vista pasa el día de vencimiento en el contexto para leerlo de la base una sola vez;
+    # si no viene (por ejemplo, serializer usado suelto), el modelo lo busca solo.
+    def _dia(self):
+        return self.context.get('dia_vencimiento')
 
     def get_estado(self, socio) -> str:
         if not socio.activo:
             return 'inactivo'
-        return 'al_dia' if socio.al_dia else 'moroso'
+        return 'al_dia' if socio.esta_al_dia(self._dia()) else 'moroso'
 
     def get_meses_adeudados(self, socio) -> list[str]:
-        return [nombre_periodo(anio, mes) for anio, mes in socio.meses_adeudados()]
+        return [nombre_periodo(anio, mes) for anio, mes in socio.meses_adeudados(self._dia())]
 
     def get_proximo_mes_a_pagar(self, socio) -> str:
-        return nombre_periodo(*socio.proximo_mes_a_pagar())
+        return nombre_periodo(*socio.proximo_mes_a_pagar(self._dia()))
 
     def get_proximo_periodo(self, socio) -> dict:
-        anio, mes = socio.proximo_mes_a_pagar()
+        anio, mes = socio.proximo_mes_a_pagar(self._dia())
         return {'mes': mes, 'anio': anio}
 
     def get_ultimo_pago(self, socio) -> str | None:
@@ -77,7 +84,7 @@ class SocioEstadoSerializer(serializers.ModelSerializer):
         return pago.fecha_pago.isoformat() if pago else None
 
     def get_link_whatsapp(self, socio) -> str | None:
-        return socio.link_whatsapp()
+        return socio.link_whatsapp(self._dia())
 
 
 class PagoSerializer(serializers.ModelSerializer):

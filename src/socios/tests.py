@@ -7,7 +7,7 @@ from django.test import TestCase
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
-from .models import Socio, Pago
+from .models import ConfiguracionClub, Socio, Pago
 
 
 def con_fecha(anio, mes, dia):
@@ -167,13 +167,20 @@ class SocioApiTests(APITestCase):
         socio.refresh_from_db()
         self.assertEqual(socio.nombre, 'Ana')
 
-    def test_dar_de_baja_borra_tambien_los_pagos(self):
+    def test_no_se_puede_eliminar_un_socio_con_pagos(self):
         socio = crear_socio()
         pagar(socio, 2026, 9)
         respuesta = self.client.delete(f'/api/socios/{socio.id}/')
+        self.assertEqual(respuesta.status_code, 409)
+        self.assertIn('detail', respuesta.data)
+        self.assertEqual(Socio.objects.count(), 1)
+        self.assertEqual(Pago.objects.count(), 1)
+
+    def test_se_puede_eliminar_un_socio_sin_pagos(self):
+        socio = crear_socio()
+        respuesta = self.client.delete(f'/api/socios/{socio.id}/')
         self.assertEqual(respuesta.status_code, 204)
         self.assertEqual(Socio.objects.count(), 0)
-        self.assertEqual(Pago.objects.count(), 0)
 
     def test_listado_incluye_estado_y_link(self):
         crear_socio()
@@ -428,7 +435,8 @@ class PantallaPrincipalTests(TestCase):
         respuesta = self.client.get(reverse('home'))
         self.assertEqual(respuesta.status_code, 200)
         self.assertContains(respuesta, 'Club La Lonja')
-        self.assertContains(respuesta, 'const MONTO_CUOTA = 5000;')
+        # El monto sale de ConfiguracionClub y lo lee home.js desde este atributo
+        self.assertContains(respuesta, 'data-monto-cuota="5000.00"')
 
     def test_ficha_del_socio_usa_la_misma_pagina(self):
         socio = crear_socio()
@@ -436,3 +444,93 @@ class PantallaPrincipalTests(TestCase):
         self.assertEqual(self.client.get(f'/socios/{socio.id}/').status_code, 302)
         self.client.login(username='secretaria', password='clave12345')
         self.assertEqual(self.client.get(f'/socios/{socio.id}/').status_code, 200)
+
+
+class ReingresoDeSociosTests(APITestCase):
+    def setUp(self):
+        self.usuario = User.objects.create_user('secretaria', password='clave12345', is_staff=True)
+        self.client.force_authenticate(self.usuario)
+
+    def test_baja_y_reingreso_conservan_el_historial(self):
+        socio = crear_socio(fecha_alta=date(2026, 1, 10))
+        pagar(socio, 2026, 1)
+        self.client.patch(f'/api/socios/{socio.id}/', {'activo': False}, format='json')
+        with con_fecha(2026, 11, 19):
+            self.client.patch(f'/api/socios/{socio.id}/', {'activo': True}, format='json')
+        socio.refresh_from_db()
+        self.assertTrue(socio.activo)
+        self.assertEqual(socio.fecha_alta, date(2026, 1, 10))
+        self.assertEqual(socio.fecha_reingreso, date(2026, 11, 19))
+        self.assertEqual(Pago.objects.filter(socio=socio).count(), 1)
+
+    def test_al_volver_no_se_le_cobran_los_meses_que_estuvo_de_baja(self):
+        socio = crear_socio(fecha_alta=date(2026, 1, 10))
+        pagar(socio, 2026, 1)
+        socio.activo = False
+        socio.save()
+        with con_fecha(2026, 11, 19):
+            socio.activo = True
+            socio.save()
+            self.assertEqual(socio.meses_adeudados(), [(2026, 11)])
+
+    def test_editar_un_socio_activo_no_cambia_el_reingreso(self):
+        socio = crear_socio()
+        socio.nombre = 'Otro'
+        socio.save()
+        socio.refresh_from_db()
+        self.assertIsNone(socio.fecha_reingreso)
+
+
+class ConfiguracionDeLaCuotaTests(APITestCase):
+    def setUp(self):
+        self.usuario = User.objects.create_user('secretaria', password='clave12345', is_staff=True)
+        self.client.force_authenticate(self.usuario)
+
+    def test_se_crea_con_los_valores_de_siempre(self):
+        configuracion = ConfiguracionClub.actual()
+        self.assertEqual(configuracion.dia_vencimiento, 3)
+        self.assertEqual(configuracion.monto_cuota, 5000)
+
+    def test_es_una_sola_fila(self):
+        ConfiguracionClub.actual()
+        ConfiguracionClub(monto_cuota=7000, dia_vencimiento=10).save()
+        self.assertEqual(ConfiguracionClub.objects.count(), 1)
+        self.assertEqual(ConfiguracionClub.actual().monto_cuota, 7000)
+
+    def test_cambiar_el_dia_de_vencimiento_rige_en_el_acto(self):
+        socio = crear_socio(fecha_alta=date(2026, 10, 1))
+        pagar(socio, 2026, 10)
+        with con_fecha(2026, 11, 8):
+            self.assertFalse(socio.al_dia)  # vencía el 3: noviembre ya se debe
+            ConfiguracionClub(monto_cuota=5000, dia_vencimiento=10).save()
+            self.assertTrue(socio.al_dia)  # ahora vence el 10: todavía no
+            respuesta = self.client.get('/api/socios/')
+        self.assertEqual(respuesta.data['results'][0]['estado'], 'al_dia')
+
+    def test_pagar_sugiere_el_monto_configurado(self):
+        ConfiguracionClub(monto_cuota=8500, dia_vencimiento=3).save()
+        socio = crear_socio()
+        with con_fecha(2026, 11, 19):
+            respuesta = self.client.post(f'/api/socios/{socio.id}/pagar/', {}, format='json')
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(Pago.objects.get().monto, 8500)
+
+    def test_el_mensaje_de_whatsapp_usa_el_dia_configurado(self):
+        ConfiguracionClub(monto_cuota=5000, dia_vencimiento=10).save()
+        socio = crear_socio()
+        with con_fecha(2026, 11, 19):
+            link = socio.link_whatsapp()
+        self.assertIn('vence el día 10', parse_qs(urlparse(link).query)['text'][0])
+
+
+class VistasDeTemplatesTests(TestCase):
+    def test_home_pide_ser_staff(self):
+        self.assertEqual(self.client.get('/').status_code, 302)
+
+    def test_home_muestra_la_configuracion_de_la_base(self):
+        ConfiguracionClub(monto_cuota=7500, dia_vencimiento=5).save()
+        self.client.force_login(User.objects.create_user('secretaria', password='clave12345', is_staff=True))
+        respuesta = self.client.get(reverse('home'))
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.context['dia_vencimiento'], 5)
+        self.assertEqual(respuesta.context['monto_cuota'], 7500)

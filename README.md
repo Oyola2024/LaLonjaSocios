@@ -45,10 +45,11 @@ El sistema tiene:
 
 ### ¿Cómo se sabe si un socio debe la cuota?
 
-- La cuota de cada mes **vence el día 3** (se cambia en `DIA_VENCIMIENTO`, en `settings.py`).
+- La cuota de cada mes **vence el día 3** (se cambia desde el panel de administración, en **Configuración de la cuota**, y rige en el acto, sin reiniciar el servidor).
 - Un mes está **vencido** cuando ya pasó el día 3. Hasta el día 3 inclusive todavía no se considera atrasado.
 - Un socio **debe** todos los meses vencidos, desde el mes en que se dio de alta, que no tengan un pago registrado.
 - Los socios **inactivos** (dados de baja, con el casillero "Socio activo" destildado) conservan su historial pero **no figuran como deudores** ni se les ofrece el aviso.
+- Un socio dado de baja **puede volver**: al reactivarlo, las cuotas se cuentan desde el mes de su reingreso (no se le cobran los meses que estuvo de baja) y se conserva su historial completo.
 - Si debe algo, aparece como **"Debe cuota"** y se habilita el botón **"Avisar por WhatsApp"**, que abre WhatsApp con el mensaje ya escrito y la lista de meses adeudados. La secretaria solo aprieta "Enviar".
 
 ---
@@ -90,7 +91,7 @@ El sistema tiene:
 
 ## 🗂 Planificación de la base de datos
 
-El sistema tiene **2 modelos propios** (más el `User` que trae Django para el login de la secretaria).
+El sistema tiene **3 modelos propios** (más el `User` que trae Django para el login de la secretaria).
 
 ### Diagrama entidad-relación
 
@@ -108,6 +109,7 @@ erDiagram
         string direccion
         date fecha_alta
         bool activo
+        date fecha_reingreso
     }
     PAGO {
         int id PK
@@ -118,6 +120,11 @@ erDiagram
         date fecha_pago
         string forma_pago
     }
+    CONFIGURACION_CLUB {
+        int id PK
+        decimal monto_cuota
+        int dia_vencimiento
+    }
 ```
 
 ### ¿Qué significa cada modelo?
@@ -127,9 +134,12 @@ erDiagram
 | --------- | --------------------------------------------------------------------------- | --------------------- |
 | **Socio** | Persona asociada al club (activa o dada de baja)                            | Tiene muchos`Pago`    |
 | **Pago**  | La cuota de un mes: monto, fecha y forma de pago (efectivo o transferencia) | Pertenece a un`Socio` |
+| **ConfiguracionClub** | Monto de la cuota y día de vencimiento. Una sola fila, se edita desde `/admin/` | — (es un dato suelto) |
 
 Un socio **no puede tener dos pagos del mismo mes y año** (restricción única `socio + mes + anio`).
-Si se da de baja a un socio, también se borran sus pagos (`on_delete=CASCADE`).
+Los pagos **nunca se borran junto con el socio**: la relación es `on_delete=RESTRICT`, así que un socio con pagos no se puede eliminar. Para dejar de contarlo se lo **da de baja** (`activo=False`), y si vuelve se lo **reactiva** (queda registrada su `fecha_reingreso`). Solo se puede eliminar físicamente un socio sin pagos (por ejemplo, uno cargado por error).
+
+El monto de la cuota y el día de vencimiento viven en la tabla `ConfiguracionClub` (no en `settings.py`), por eso cambiarlos no requiere volver a desplegar. Cada `Pago` guarda el `monto` que se cobró en ese momento, así que el historial de lo cobrado no cambia cuando cambia la cuota.
 
 ---
 
@@ -233,11 +243,12 @@ Entrá a `/` con el usuario de la secretaria (solo pueden entrar usuarios con "S
 | Dejar de contar a un socio sin perder su historial | **Editar** y destildar **Socio activo** (después se lo ve en la pestaña **Inactivos**)                                                           |
 | Avisarle a un socio que se atrasó                 | **Avisar por WhatsApp** (solo aparece si debe). Se abre WhatsApp con el mensaje escrito                                                            |
 | Corregir datos de un socio                         | **Editar**                                                                                                                                         |
-| Borrar un socio por completo                       | **Eliminar** y confirmar (borra también sus pagos)                                                                                                |
+| Dar de baja a un socio                             | **Dar de baja** y confirmar. Se conservan sus datos y pagos                                                                                       |
+| Volver a dar de alta a un socio de baja            | Pestaña **Inactivos** → **Reactivar**                                                                                                             |
 
 Para el WhatsApp, el teléfono se carga **con código de área y sin el 15** (ej: `3584123456`). El sistema agrega solo el código de Argentina.
 
-El valor de la cuota que se sugiere al cobrar se cambia en `MONTO_CUOTA` (`src/settings/settings.py`).
+El valor de la cuota que se sugiere al cobrar se cambia en `/admin/` → **Configuración de la cuota** (junto con el día de vencimiento), sin reiniciar el servidor.
 
 ### Acciones personalizadas (`@action`)
 
@@ -249,6 +260,7 @@ Además del CRUD normal hay dos endpoints especiales:
 | `GET`   | `/api/socios/resumen/`    | Socios activos, cuántos están al día, cuántos deben cuota e inactivos                                            |
 | `GET`   | `/api/socios/exportar/`   | Descarga los socios en un archivo Excel (acepta los mismos filtros del listado)                                      |
 | `GET`   | `/api/pagos/ingresos/`    | Ingresos de cada mes de un año (`?anio=2026`), según la fecha de pago                                              |
+| `DELETE` | `/api/socios/{id}/`      | Elimina un socio **sin pagos**. Si tiene pagos responde `409`: hay que darlo de baja con `PATCH {"activo": false}` |
 | `POST`  | `/api/socios/{id}/pagar/` | Registra un pago (sin body: la cuota más vieja adeudada). Acepta`mes`, `anio`, `monto`, `fecha_pago` y `forma_pago` |
 
 ### Autenticación de la API
@@ -338,13 +350,15 @@ lalonja/
 └── src/
     ├── manage.py         # comandos de Django (runserver, migrate...)
     ├── settings/         # configuración del proyecto
-    │   ├── settings.py   #   ajustes generales, DRF, CORS, JWT, día y monto de la cuota
+    │   ├── settings.py   #   ajustes generales, DRF, CORS, JWT
     │   ├── urls.py       #   direcciones principales
     │   └── routers.py    #   registro de los endpoints de la API
     ├── socios/           # la app con toda la lógica
-    │   ├── models.py     #   las tablas de la base de datos y la regla de la cuota
+    │   ├── models.py     #   las tablas de la base de datos y la regla de la cuota (incluye ConfiguracionClub)
     │   ├── serializers.py#   convierten modelos a JSON y viceversa
-    │   ├── views.py      #   pantalla principal y viewsets de la API
+    │   ├── views/        #   vistas separadas por tipo
+    │   │   ├── templates.py #  páginas HTML (pantalla de la secretaria)
+    │   │   └── api.py    #     viewsets de la API REST (JSON)
     │   ├── admin.py      #   configuración del panel de administración
     │   ├── tests.py      #   pruebas automáticas
     │   └── migrations/   #   historial de cambios de la base
@@ -359,7 +373,7 @@ lalonja/
 ### Cómo se conecta todo
 
 ```
-Pantalla (home.html, listado en `/` y ficha en `/socios/<id>/`) → API (/api/socios/) → urls.py → routers.py → ViewSet (views.py) → Serializer → Modelo → Base de datos
+Pantalla (views/templates.py + home.html, listado en `/` y ficha en `/socios/<id>/`) → API (/api/socios/) → urls.py → routers.py → ViewSet (views/api.py) → Serializer → Modelo → Base de datos
 ```
 
 ---
