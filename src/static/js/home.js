@@ -48,7 +48,9 @@ function tarjetaSocio(s) {
                 ${inactivo ? '' : '<button type="button" data-accion="pagar" class="rounded-lg border-2 border-green-600 px-4 py-2 font-bold text-green-700 hover:bg-green-50">Registrar pago</button>'}
                 <button type="button" data-accion="ver" class="rounded-lg border border-stone-300 px-4 py-2 font-semibold hover:bg-stone-100">Ver ficha</button>
                 <button type="button" data-accion="editar" class="rounded-lg border border-stone-300 px-4 py-2 font-semibold hover:bg-stone-100">Editar</button>
-                <button type="button" data-accion="baja" class="rounded-lg border border-red-300 px-4 py-2 font-semibold text-red-700 hover:bg-red-50">Eliminar</button>
+                ${inactivo
+                    ? '<button type="button" data-accion="reactivar" class="rounded-lg border-2 border-green-600 px-4 py-2 font-bold text-green-700 hover:bg-green-50">Reactivar</button>'
+                    : '<button type="button" data-accion="baja" class="rounded-lg border border-red-300 px-4 py-2 font-semibold text-red-700 hover:bg-red-50">Dar de baja</button>'}
             </div>
         </div>
     </article>`;
@@ -153,6 +155,7 @@ $('lista').addEventListener('click', (e) => {
     if (boton.dataset.accion === 'editar') abrirFormulario(socioActual);
     if (boton.dataset.accion === 'pagar') abrirPago(socioActual);
     if (boton.dataset.accion === 'baja') abrirBaja(socioActual);
+    if (boton.dataset.accion === 'reactivar') reactivar(socioActual);
 });
 
 $('lista').addEventListener('click', (e) => {
@@ -266,24 +269,33 @@ $('form-pago').addEventListener('submit', async (e) => {
     }
 });
 
-// ---------- Dar de baja ----------
+// ---------- Dar de baja y reactivar ----------
+// No se borra nada: la baja destilda "Socio activo" y se conservan sus pagos.
+// Un socio de baja puede volver con "Reactivar".
 function abrirBaja(socio) {
     $('texto-baja').innerHTML =
         `¿Seguro que querés dar de baja a <strong>${esc(socio.nombre)} ${esc(socio.apellido)}</strong> (DNI ${esc(socio.dni)})?`;
     $('dlg-baja').showModal();
 }
 
-$('form-baja').addEventListener('submit', async (e) => {
-    e.preventDefault();
+async function cambiarActivo(socio, activo, mensaje) {
     try {
-        await pedir(`${API}${socioActual.id}/`, { method: 'DELETE' });
-        $('dlg-baja').close();
-        avisar('Socio eliminado.');
-        if (fichaId) irAlListado(); else actualizarTodo();
+        await pedir(`${API}${socio.id}/`, { method: 'PATCH', body: JSON.stringify({ activo }) });
+        avisar(mensaje);
+        actualizarTodo();
     } catch (error) {
-        $('dlg-baja').close();
         avisar(mensajeDeError(error));
     }
+}
+
+function reactivar(socio) {
+    return cambiarActivo(socio, true, 'Socio reactivado. Las cuotas se cuentan desde este mes.');
+}
+
+$('form-baja').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('dlg-baja').close();
+    await cambiarActivo(socioActual, false, 'Socio dado de baja. Se conserva su historial.');
 });
 
 // ---------- Ficha del socio ----------
@@ -320,7 +332,9 @@ function dibujarFicha(s) {
                 ${whatsapp}
                 ${activo ? '<button type="button" id="ficha-pagar" class="rounded-lg bg-green-600 px-5 py-3 font-bold text-white hover:bg-green-700">Cobrar cuota</button>' : ''}
                 <button type="button" id="ficha-editar" class="rounded-lg border border-stone-300 px-5 py-3 font-semibold hover:bg-stone-100">Editar</button>
-                <button type="button" id="ficha-eliminar" class="rounded-lg border border-red-300 px-5 py-3 font-semibold text-red-700 hover:bg-red-50">Eliminar</button>
+                ${activo
+                    ? '<button type="button" id="ficha-baja" class="rounded-lg border border-red-300 px-5 py-3 font-semibold text-red-700 hover:bg-red-50">Dar de baja</button>'
+                    : '<button type="button" id="ficha-reactivar" class="rounded-lg bg-green-600 px-5 py-3 font-bold text-white hover:bg-green-700">Reactivar</button>'}
             </div>
         </div>
         <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -333,7 +347,8 @@ function dibujarFicha(s) {
     </section>`;
     if ($('ficha-pagar')) $('ficha-pagar').onclick = () => abrirPago(s);
     $('ficha-editar').onclick = () => abrirFormulario(s);
-    $('ficha-eliminar').onclick = () => abrirBaja(s);
+    if ($('ficha-baja')) $('ficha-baja').onclick = () => abrirBaja(s);
+    if ($('ficha-reactivar')) $('ficha-reactivar').onclick = () => reactivar(s);
 
     $('ficha-pagos').innerHTML = s.pagos.length ? `
         <table class="w-full min-w-[34rem] text-left">

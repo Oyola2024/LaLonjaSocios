@@ -102,11 +102,8 @@ SIMPLE_JWT = {
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
 
-# Cuotas del club
-# Día del mes en que vence la cuota social
-DIA_VENCIMIENTO = 3
-# Valor de la cuota mensual en pesos (se puede cambiar al registrar cada pago)
-MONTO_CUOTA = 5000
+# El monto de la cuota y el día de vencimiento ya no se definen acá: viven en la tabla
+# ConfiguracionClub (se editan desde /admin/ sin reiniciar el servidor).
 
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
