@@ -15,16 +15,21 @@ from pathlib import Path
 from datetime import timedelta
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-SECRET_KEY = os.environ.get(
-    'SECRET_KEY',
-    'django-insecure-lalonja-4k#9v!q2x7m@c8r1t$z6p0w_h5y3n^e&b+d*u-j', 
-)
+# En producción DEBUG tiene que estar apagado. Para desarrollar local: DEBUG=True
+DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 
-DEBUG = os.environ.get('DEBUG', 'True') == 'True'  
+# La clave secreta NUNCA va en el código: se carga como variable de entorno.
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = 'clave-solo-para-desarrollo-local'
+    else:
+        raise ImproperlyConfigured('Falta la variable de entorno SECRET_KEY')
 
 ALLOWED_HOSTS = [h for h in os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if h]
 RENDER_HOST = os.environ.get('RENDER_EXTERNAL_HOSTNAME')  
@@ -34,6 +39,8 @@ if RENDER_HOST:
 CSRF_TRUSTED_ORIGINS = ['https://*.onrender.com']  
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 
 # Application definition
