@@ -8,3 +8,10 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Datos y archivos generados (no van al repo)
+backups/
+*.sqlite3
+.env
+src/tailwindcss
+src/staticfiles/

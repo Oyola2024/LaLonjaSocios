@@ -1,13 +1,11 @@
+# Vistas de la API REST (JSON). Las páginas HTML están en templates.py
 from decimal import Decimal
 from io import BytesIO
 
-from django.conf import settings
-from django.contrib.admin.views.decorators import staff_member_required
-from django.http import HttpResponse
-from django.shortcuts import render
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, ProtectedError, Q, RestrictedError, Sum
 from django.db.models.functions import ExtractMonth
-from .models import Socio, Pago, MESES, hoy, nombre_periodo
+from django.http import HttpResponse
+from ..models import ConfiguracionClub, Socio, Pago, MESES, hoy, nombre_periodo
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -19,8 +17,7 @@ from openpyxl.styles import Font
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter, OpenApiResponse
 
-
-from .serializers import (
+from ..serializers import (
     SocioSerializer,
     SocioEstadoSerializer,
     SocioDetalleSerializer,
@@ -29,22 +26,6 @@ from .serializers import (
     ResumenSerializer,
     IngresosSerializer,
 )
-
-
-# Solo entra personal del club (usuarios "staff"); si no, pide iniciar sesión
-@staff_member_required
-def home(request, pk=None):
-    # La misma página muestra el listado (/) y la ficha de un socio (/socios/<id>/)
-    return render(request, 'home.html', {
-        'monto_cuota': settings.MONTO_CUOTA,
-        'dia_vencimiento': settings.DIA_VENCIMIENTO,
-    })
-
-
-# Ingresos de cada mes (/ingresos/); los datos los trae la API /api/pagos/ingresos/
-@staff_member_required
-def ingresos(request):
-    return render(request, 'ingresos.html')
 
 
 @extend_schema_view(
@@ -73,6 +54,18 @@ class SocioViewSet(viewsets.ModelViewSet):
 
     search_fields = ['nombre', 'apellido', 'dni']
 
+    def _dia_vencimiento(self):
+        # Se lee de la base una sola vez por pedido, no una vez por socio
+        if not hasattr(self, '_dia_vencimiento_cache'):
+            self._dia_vencimiento_cache = ConfiguracionClub.actual().dia_vencimiento
+        return self._dia_vencimiento_cache
+
+    def get_serializer_context(self):
+        contexto = super().get_serializer_context()
+        if not getattr(self, 'swagger_fake_view', False):
+            contexto['dia_vencimiento'] = self._dia_vencimiento()
+        return contexto
+
     def get_queryset(self):
         queryset = super().get_queryset()
         estado = self.request.query_params.get('estado') if self.request else None
@@ -81,7 +74,8 @@ class SocioViewSet(viewsets.ModelViewSet):
         elif self.action in ('list', 'exportar') and estado in ('al_dia', 'moroso'):
             # El estado se calcula con los pagos, por eso se filtra en Python
             activos = queryset.filter(activo=True)
-            ids = [socio.id for socio in activos if socio.al_dia == (estado == 'al_dia')]
+            dia = self._dia_vencimiento()
+            ids = [socio.id for socio in activos if socio.esta_al_dia(dia) == (estado == 'al_dia')]
             queryset = queryset.filter(id__in=ids)
         return queryset
 
@@ -95,15 +89,40 @@ class SocioViewSet(viewsets.ModelViewSet):
         return SocioEstadoSerializer
 
     @extend_schema(
+        summary="Eliminar un socio",
+        description=(
+            "Solo se puede eliminar un socio que no tiene pagos (por ejemplo, uno cargado por error). "
+            "Si tiene pagos registrados responde 409: los comprobantes no se borran, "
+            "hay que darlo de baja con `PATCH {\"activo\": false}`."
+        ),
+        responses={
+            204: OpenApiResponse(description="Socio eliminado"),
+            409: OpenApiResponse(description="Tiene pagos registrados: darlo de baja en vez de eliminarlo"),
+        },
+    )
+    def destroy(self, request, *args, **kwargs):
+        socio = self.get_object()
+        try:
+            socio.delete()
+        except (ProtectedError, RestrictedError):
+            return Response(
+                {'detail': 'No se puede eliminar un socio que tiene pagos registrados. '
+                           'Dalo de baja para que deje de figurar como deudor.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(
         summary="Resumen de socios",
         description="Socios activos, los que están al día, los que deben cuota y los inactivos (dados de baja).",
         responses=ResumenSerializer,
     )
     @action(detail=False, methods=['get'])
     def resumen(self, request):
+        dia = self._dia_vencimiento()
         socios = list(Socio.objects.all().prefetch_related('pagos'))
         activos = [socio for socio in socios if socio.activo]
-        al_dia = sum(1 for socio in activos if socio.al_dia)
+        al_dia = sum(1 for socio in activos if socio.esta_al_dia(dia))
         return Response({
             'total': len(activos),
             'al_dia': al_dia,
@@ -135,12 +154,13 @@ class SocioViewSet(viewsets.ModelViewSet):
         for celda in hoja[1]:
             celda.font = Font(bold=True)
 
+        dia = self._dia_vencimiento()
         estados = {'al_dia': 'Al día', 'moroso': 'Debe cuota', 'inactivo': 'Inactivo'}
         for socio in socios:
             if not socio.activo:
                 estado = 'inactivo'
             else:
-                estado = 'al_dia' if socio.al_dia else 'moroso'
+                estado = 'al_dia' if socio.esta_al_dia(dia) else 'moroso'
             pago = socio.ultimo_pago()
             hoja.append([
                 socio.apellido,
@@ -151,7 +171,7 @@ class SocioViewSet(viewsets.ModelViewSet):
                 socio.direccion or '',
                 socio.fecha_alta,
                 estados[estado],
-                ', '.join(nombre_periodo(anio, mes) for anio, mes in socio.meses_adeudados()),
+                ', '.join(nombre_periodo(anio, mes) for anio, mes in socio.meses_adeudados(dia)),
                 pago.fecha_pago if pago else '',
             ])
 
@@ -187,6 +207,8 @@ class SocioViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def pagar(self, request, pk=None):
         socio = self.get_object()
+        configuracion = ConfiguracionClub.actual()
+        dia = configuracion.dia_vencimiento
         entrada = PagarSerializer(data=request.data)
         entrada.is_valid(raise_exception=True)
         datos = entrada.validated_data
@@ -194,7 +216,7 @@ class SocioViewSet(viewsets.ModelViewSet):
         if 'mes' in datos:
             anio, mes = datos['anio'], datos['mes']
         else:
-            anio, mes = socio.proximo_mes_a_pagar()
+            anio, mes = socio.proximo_mes_a_pagar(dia)
 
         if socio.pagos.filter(anio=anio, mes=mes).exists():
             return Response(
@@ -206,13 +228,14 @@ class SocioViewSet(viewsets.ModelViewSet):
             socio=socio,
             anio=anio,
             mes=mes,
-            monto=datos.get('monto', settings.MONTO_CUOTA),
+            monto=datos.get('monto', configuracion.monto_cuota),
             fecha_pago=datos.get('fecha_pago', hoy()),
             forma_pago=datos.get('forma_pago', 'efectivo'),
         )
         # Se vuelve a leer el socio para que el estado salga actualizado
         socio = Socio.objects.prefetch_related('pagos').get(pk=socio.pk)
-        return Response(SocioDetalleSerializer(socio).data, status=status.HTTP_201_CREATED)
+        datos_socio = SocioDetalleSerializer(socio, context={'dia_vencimiento': dia}).data
+        return Response(datos_socio, status=status.HTTP_201_CREATED)
 
 
 class PagoViewSet(viewsets.ModelViewSet):

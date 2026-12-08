@@ -1,5 +1,5 @@
 from rest_framework.routers import DefaultRouter
-from socios.views import (
+from socios.views.api import (
     SocioViewSet,
     PagoViewSet,
 )
